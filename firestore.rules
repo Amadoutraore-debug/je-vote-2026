@@ -1,0 +1,62 @@
+rules_version = '2';
+// Règles de sécurité Firestore pour « Je vote 2026 ».
+// - Un bulletin par appareil, par jour (GMT) et par concours : ballots/{uid}_{jour}_{concours}
+// - Les compteurs counts/{concours} ne peuvent monter que de 1, en même temps qu'un nouveau bulletin.
+// - Personne ne peut modifier ni supprimer un vote depuis le site.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function today() {
+      return string(math.floor(request.time.toMillis() / 86400000));
+    }
+    function contestOk(c) {
+      return c in ['communes', 'regions'];
+    }
+    function votingOpen() {
+      // Clôture : 31/12/2026 23:59 GMT
+      return request.time < timestamp.date(2026, 12, 31) + duration.value(1439, 'm');
+    }
+    function ballotPath(c) {
+      return /databases/$(database)/documents/ballots/$(request.auth.uid + '_' + today() + '_' + c);
+    }
+    function countsPath(c) {
+      return /databases/$(database)/documents/counts/$(c);
+    }
+    function oldCount(c, field) {
+      return exists(countsPath(c)) ? get(countsPath(c)).data.get(field, 0) : 0;
+    }
+
+    match /ballots/{ballotId} {
+      allow get: if request.auth != null && resource.data.uid == request.auth.uid;
+      allow list, update, delete: if false;
+      allow create: if request.auth != null
+        && votingOpen()
+        && contestOk(request.resource.data.contest)
+        && ballotId == request.auth.uid + '_' + today() + '_' + request.resource.data.contest
+        && request.resource.data.keys().hasOnly(['uid', 'day', 'contest', 'choice', 'at'])
+        && request.resource.data.uid == request.auth.uid
+        && string(request.resource.data.day) == today()
+        && request.resource.data.choice is string
+        && request.resource.data.choice.matches('^[a-z0-9]{1,30}$')
+        && request.resource.data.at == request.time
+        // le compteur doit être incrémenté dans la même opération
+        && getAfter(countsPath(request.resource.data.contest)).data.get('_total', 0)
+             == oldCount(request.resource.data.contest, '_total') + 1;
+    }
+
+    match /counts/{contest} {
+      allow read: if true;
+      allow delete: if false;
+      allow create, update: if request.auth != null
+        && contestOk(contest)
+        && votingOpen()
+        && !exists(ballotPath(contest))
+        && existsAfter(ballotPath(contest))
+        && request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys()
+             .hasOnly([getAfter(ballotPath(contest)).data.choice, '_total'])
+        && request.resource.data.get(getAfter(ballotPath(contest)).data.choice, 0)
+             == oldCount(contest, getAfter(ballotPath(contest)).data.choice) + 1
+        && request.resource.data._total == oldCount(contest, '_total') + 1;
+    }
+  }
+}
